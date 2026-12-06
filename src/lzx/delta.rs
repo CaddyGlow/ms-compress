@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! MS-PATCH LZX DELTA decoding with a caller-supplied reference dictionary.
 
-use super::{Code, EXTRA_BITS, HuffmanBits, LENGTH_SYMBOLS, LzxError, OFFSET_BASE};
+use super::{
+    EXTRA_BITS, HuffmanBits, LENGTH_SYMBOLS, LzxError, OFFSET_BASE, PRE_SYMBOLS, decode_huffman,
+    inverse_e8,
+};
+use crate::huffman::TwoLevelTable;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -182,7 +186,7 @@ impl LzxDeltaDecoder {
             // Hoist block/frame limits out of the symbol loop. A run cannot
             // cross either boundary, so remaining advances once per run.
             while position < run_end {
-                let symbol = self.workspace.main.read_nonempty(&mut bits, 16)?;
+                let symbol = decode_huffman(&self.workspace.main, &mut bits);
                 bits.check()?;
                 if symbol < 256 {
                     self.window[self.window_position] = symbol as u8;
@@ -192,10 +196,10 @@ impl LzxDeltaDecoder {
                 }
                 let mut length = symbol & 7;
                 if length == 7 {
-                    if self.workspace.lengths.empty {
+                    if self.workspace.lengths.is_empty() {
                         return Err(LzxDeltaError::EmptyCode);
                     }
-                    length += self.workspace.lengths.read_nonempty(&mut bits, 16)?;
+                    length += decode_huffman(&self.workspace.lengths, &mut bits);
                 }
                 length += 2;
                 let slot = (symbol - 256) / 8;
@@ -208,11 +212,10 @@ impl LzxDeltaDecoder {
                     let mut extra =
                         bits.read(footer_bits(slot) - if aligned { 3 } else { 0 }) as usize;
                     if aligned {
-                        if self.workspace.aligned.empty {
+                        if self.workspace.aligned.is_empty() {
                             return Err(LzxDeltaError::EmptyCode);
                         }
-                        extra =
-                            (extra << 3) | self.workspace.aligned.read_nonempty(&mut bits, 7)?;
+                        extra = (extra << 3) | decode_huffman(&self.workspace.aligned, &mut bits);
                     }
                     self.recent[2] = self.recent[1];
                     self.recent[1] = self.recent[0];
@@ -252,7 +255,7 @@ impl LzxDeltaDecoder {
         self.produced += output.len() as u64;
         // Keep untransformed bytes in the history window for subsequent matches.
         if self.intel_started && self.intel_size != 0 && frame_start < 0x4000_0000 {
-            inverse_delta_e8(output, frame_start, self.intel_size);
+            inverse_e8(output, frame_start, self.intel_size);
         }
         if self.remaining == 0 && self.block_type == 3 && self.block_size & 1 != 0 {
             if bits.literal_bytes(1)? != [0] {
@@ -338,24 +341,40 @@ impl LzxDeltaDecoder {
                     for length in &mut lengths {
                         *length = bits.read(3) as u8;
                     }
-                    self.workspace.aligned = Code::new(&lengths, 7)?;
+                    self.workspace
+                        .aligned
+                        .rebuild::<8>(&lengths)
+                        .map_err(LzxError::from)?;
                 }
                 let workspace = &mut self.workspace;
-                read_delta_lengths(bits, &mut workspace.main_lengths[..256], 256)?;
                 read_delta_lengths(
                     bits,
+                    &mut workspace.pre,
+                    &mut workspace.main_lengths[..256],
+                    256,
+                )?;
+                read_delta_lengths(
+                    bits,
+                    &mut workspace.pre,
                     &mut workspace.main_lengths[256..self.main_symbols],
                     self.main_symbols - 256,
                 )?;
                 read_delta_lengths(
                     bits,
+                    &mut workspace.pre,
                     &mut workspace.length_lengths[..LENGTH_SYMBOLS],
                     LENGTH_SYMBOLS,
                 )?;
                 bits.check()?;
-                workspace.main = Code::new(&workspace.main_lengths[..self.main_symbols], 16)?;
-                workspace.lengths = Code::new(&workspace.length_lengths[..LENGTH_SYMBOLS], 16)?;
-                if workspace.main.empty {
+                workspace
+                    .main
+                    .rebuild::<2576>(&workspace.main_lengths[..self.main_symbols])
+                    .map_err(LzxError::from)?;
+                workspace
+                    .lengths
+                    .rebuild::<LENGTH_SYMBOLS>(&workspace.length_lengths[..LENGTH_SYMBOLS])
+                    .map_err(LzxError::from)?;
+                if workspace.main.is_empty() {
                     return Err(LzxDeltaError::EmptyCode);
                 }
                 self.intel_started |= workspace.main_lengths[0xe8] != 0;
@@ -378,38 +397,6 @@ impl LzxDeltaDecoder {
             _ => return Err(LzxError::InvalidBlockType.into()),
         }
         Ok(())
-    }
-}
-
-fn inverse_delta_e8(output: &mut [u8], frame_start: u64, file_size: i32) {
-    let mut position = 0;
-    while position + 10 < output.len() {
-        // Skip eight non-E8 bytes with one word probe. The zero-byte test may
-        // report extra candidates, but can never skip a real E8 byte.
-        let bytes = &output[position..position + 8];
-        let word = u64::from_ne_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) ^ 0xe8e8_e8e8_e8e8_e8e8;
-        if word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 == 0 {
-            position += 8;
-            continue;
-        }
-        if output[position] != 0xe8 {
-            position += 1;
-            continue;
-        }
-        let bytes = &output[position + 1..position + 5];
-        let absolute = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let current = (frame_start + position as u64) as i32;
-        if absolute >= -current && absolute < file_size {
-            let relative = if absolute >= 0 {
-                absolute.wrapping_sub(current)
-            } else {
-                absolute.wrapping_add(file_size)
-            };
-            output[position + 1..position + 5].copy_from_slice(&relative.to_le_bytes());
-        }
-        position += 5;
     }
 }
 
@@ -479,6 +466,7 @@ impl<'a> DeltaBits<'a> {
 }
 
 impl HuffmanBits for DeltaBits<'_> {
+    #[inline(always)]
     fn ensure(&mut self, count: usize) {
         while self.available < count {
             let Some(word) = self.input[self.next..].get(..2) else {
@@ -491,14 +479,12 @@ impl HuffmanBits for DeltaBits<'_> {
         }
     }
 
+    #[inline(always)]
     fn peek(&self, count: usize) -> u32 {
-        if count == 0 {
-            0
-        } else {
-            (self.buffer >> (64 - count)) as u32
-        }
+        ((self.buffer >> 1) >> (63 - count)) as u32
     }
 
+    #[inline(always)]
     fn remove(&mut self, count: usize) {
         if count > self.available {
             self.truncated = true;
@@ -514,18 +500,21 @@ impl HuffmanBits for DeltaBits<'_> {
 struct DeltaWorkspace {
     main_lengths: [u8; 2576],
     length_lengths: [u8; LENGTH_SYMBOLS],
-    main: Code<2576>,
-    lengths: Code<LENGTH_SYMBOLS>,
-    aligned: Code<8>,
+    main: TwoLevelTable<u32, 11, 16, 4648>,
+    lengths: TwoLevelTable<u16, 9, 16, 878>,
+    aligned: TwoLevelTable<u16, 7, 7, 128>,
+    pre: TwoLevelTable<u16, 7, 15, 390>,
 }
+
 impl DeltaWorkspace {
     fn empty() -> Self {
         Self {
             main_lengths: [0; 2576],
             length_lengths: [0; LENGTH_SYMBOLS],
-            main: Code::empty(16),
-            lengths: Code::empty(16),
-            aligned: Code::empty(7),
+            main: TwoLevelTable::empty(),
+            lengths: TwoLevelTable::empty(),
+            aligned: TwoLevelTable::empty(),
+            pre: TwoLevelTable::empty(),
         }
     }
 }
@@ -545,28 +534,30 @@ fn offset_base(slot: usize) -> usize {
 }
 fn read_delta_lengths(
     bits: &mut DeltaBits<'_>,
+    pre: &mut TwoLevelTable<u16, 7, 15, 390>,
     lengths: &mut [u8],
     count: usize,
 ) -> Result<(), LzxDeltaError> {
-    let mut pre_lengths = [0u8; 20];
+    let mut pre_lengths = [0u8; PRE_SYMBOLS];
     for length in &mut pre_lengths {
         *length = bits.read(4) as u8;
     }
     bits.check()?;
-    let pre = Code::<20>::new(&pre_lengths, 15)?;
-    if pre.empty {
+    pre.rebuild::<PRE_SYMBOLS>(&pre_lengths)
+        .map_err(LzxError::from)?;
+    if pre.is_empty() {
         return Err(LzxDeltaError::EmptyCode);
     }
     let mut position = 0;
     while position < count {
-        let symbol = pre.read_nonempty(bits, 15)?;
+        let symbol = decode_huffman(pre, bits);
         let (run, length) = match symbol {
             0..=16 => (1, super::delta_length(lengths[position], symbol)),
             17 => (4 + bits.read(4) as usize, 0),
             18 => (20 + bits.read(5) as usize, 0),
             19 => {
                 let run = 4 + bits.read(1) as usize;
-                let delta = pre.read_nonempty(bits, 15)?;
+                let delta = decode_huffman(pre, bits);
                 if delta > 16 {
                     return Err(LzxError::InvalidLengthRun.into());
                 }

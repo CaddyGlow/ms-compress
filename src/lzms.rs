@@ -4,11 +4,19 @@
 // src/compress_common.c and include/wimlib/lzms_constants.h (wimlib 1.14.5).
 //! Safe raw-block LZMS decoding with adaptive Huffman and binary range coding.
 
+use crate::huffman::{TableEntry, decode_subtable_slice, fill_two_level_table};
 use crate::memory::resize_within_capacity;
 use alloc::vec::Vec;
 
 #[path = "lzms_encode.rs"]
 pub mod encode;
+
+const MAX_CODEWORD_LEN: usize = 15;
+const NUM_SYMBOL_BITS: u32 = 10;
+const SYMBOL_MASK: u32 = (1 << NUM_SYMBOL_BITS) - 1;
+const FREQ_MASK: u32 = !SYMBOL_MASK;
+const MAX_SYMBOLS: usize = 800;
+const TOTAL_PROBS: usize = 16 + 32 + 64 * 6;
 
 /// A malformed or unsupported raw LZMS block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,11 +34,13 @@ pub enum LzmsError {
     /// A match would extend beyond the requested output slice.
     MatchExceedsOutput,
 }
+
 impl core::fmt::Display for LzmsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "invalid LZMS block: {self:?}")
     }
 }
+
 impl core::error::Error for LzmsError {}
 
 fn filled_buffer<T: Clone>(size: usize, value: T) -> Result<Vec<T>, LzmsError> {
@@ -43,7 +53,9 @@ struct ReverseBits<'a> {
     buffer: u64,
     available: u32,
 }
+
 impl<'a> ReverseBits<'a> {
+    #[inline(always)]
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
@@ -52,29 +64,78 @@ impl<'a> ReverseBits<'a> {
             available: 0,
         }
     }
+
+    #[inline(always)]
     fn ensure(&mut self, count: u32) {
-        while self.available < count {
-            let word = if self.next >= 2 {
-                self.next -= 2;
-                u16::from_le_bytes([self.input[self.next], self.input[self.next + 1]])
+        if self.available >= count {
+            return;
+        }
+        // Refill an 8-byte LE window ending at `next + ceil(available / 16) * 2`:
+        // when `next >= 8`, the upper `available` bits of `word << (avail & 15)`
+        // re-read already-buffered words verbatim while loading `load_bits`
+        // new bits below them, preserving live bits under `|=`.
+        let avail = 64 - self.available;
+        let load_bits = avail & !15;
+        let step = (load_bits >> 3) as usize;
+        if self.next >= 8 {
+            let new_next = self.next - step;
+            if let Some(chunk) = self.input.get(new_next..new_next + 8) {
+                let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                self.next = new_next;
+                self.buffer |= word << (avail & 15);
+                self.available += load_bits;
+                return;
+            }
+        }
+        let (next, buffer, available) =
+            Self::ensure_slow_vals(self.input, self.next, self.buffer, self.available, count);
+        self.next = next;
+        self.buffer = buffer;
+        self.available = available;
+    }
+
+    // Pass fields by value so the hot decode loop keeps `ReverseBits` in
+    // registers instead of spilling it to a stack slot for `&mut self`.
+    #[cold]
+    #[inline(never)]
+    fn ensure_slow_vals(
+        input: &[u8],
+        mut next: usize,
+        mut buffer: u64,
+        mut available: u32,
+        count: u32,
+    ) -> (usize, u64, u32) {
+        while available < count {
+            let word = if next >= 2 {
+                next -= 2;
+                u16::from_le_bytes([input[next], input[next + 1]])
             } else {
                 0
             };
-            self.buffer |= u64::from(word) << (48 - self.available);
-            self.available += 16;
+            buffer |= u64::from(word) << (48 - available);
+            available += 16;
         }
+        (next, buffer, available)
     }
+
+    #[inline(always)]
+    fn peek_loaded(&self, count: u32) -> u32 {
+        ((self.buffer >> 1) >> (63 - count)) as u32
+    }
+
+    #[inline(always)]
     fn peek(&mut self, count: u32) -> u32 {
-        if count == 0 {
-            return 0;
-        }
         self.ensure(count);
-        (self.buffer >> (64 - count)) as u32
+        self.peek_loaded(count)
     }
+
+    #[inline(always)]
     fn consume(&mut self, count: u32) {
         self.buffer <<= count;
         self.available -= count;
     }
+
+    #[inline(always)]
     fn read(&mut self, count: u32) -> u32 {
         let value = self.peek(count);
         self.consume(count);
@@ -87,6 +148,7 @@ struct X86FilterState {
     targets: Vec<i32>,
     next_base: i32,
 }
+
 impl X86FilterState {
     fn new() -> Result<Self, LzmsError> {
         Ok(Self {
@@ -94,6 +156,7 @@ impl X86FilterState {
             next_base: 0,
         })
     }
+
     fn begin(&mut self, length: usize) -> i32 {
         // A gap of 65536 makes every prior-block timestamp ineligible.
         // Clear only before the signed counter would wrap.
@@ -108,19 +171,24 @@ impl X86FilterState {
     }
 }
 
-fn x86_opcode_in_word(bytes: &[u8]) -> bool {
-    let word = u64::from_ne_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
+#[inline(always)]
+fn x86_opcode_mask(word: u64) -> u64 {
     let zero =
         |value: u64| value.wrapping_sub(0x0101_0101_0101_0101) & !value & 0x8080_8080_8080_8080;
-    // Masked pairs recognize 48/4c and e8/e9. False positives only cause a
-    // scalar scan; the word probe never skips a possible instruction.
+    // Masked pairs recognize 48/4c and e8/e9. False positives only trigger a
+    // single-byte check; the word probe never skips a matching opcode byte.
     zero(word ^ 0xffff_ffff_ffff_ffff)
         | zero(word ^ 0xf0f0_f0f0_f0f0_f0f0)
         | zero((word & 0xfbfb_fbfb_fbfb_fbfb) ^ 0x4848_4848_4848_4848)
         | zero((word & 0xfefe_fefe_fefe_fefe) ^ 0xe8e8_e8e8_e8e8_e8e8)
-        != 0
+}
+
+#[cfg(test)]
+fn x86_opcode_in_word(bytes: &[u8]) -> bool {
+    let word = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    x86_opcode_mask(word) != 0
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +196,7 @@ struct Probability {
     zeros: u32,
     recent: u64,
 }
+
 impl Default for Probability {
     fn default() -> Self {
         Self {
@@ -136,11 +205,13 @@ impl Default for Probability {
         }
     }
 }
+
 #[derive(Debug)]
 struct Decision {
     state: usize,
     probabilities: Vec<Probability>,
 }
+
 impl Decision {
     fn new(states: usize) -> Result<Self, LzmsError> {
         Ok(Self {
@@ -149,35 +220,40 @@ impl Decision {
         })
     }
 }
+
 struct RangeDecoder<'a> {
-    input: &'a [u8],
-    next: usize,
+    words: &'a [[u8; 2]],
     range: u32,
     code: u32,
 }
+
 impl<'a> RangeDecoder<'a> {
+    #[inline(always)]
     fn new(input: &'a [u8]) -> Self {
         let code = (u32::from(u16::from_le_bytes([input[0], input[1]])) << 16)
             | u32::from(u16::from_le_bytes([input[2], input[3]]));
+        let (words, _) = input[4..].as_chunks::<2>();
         Self {
-            input,
-            next: 4,
+            words,
             range: u32::MAX,
             code,
         }
     }
-    fn bit(&mut self, decision: &mut Decision) -> bool {
-        let entry = &mut decision.probabilities[decision.state];
+
+    #[inline(always)]
+    fn bit<const STATES: usize>(
+        &mut self,
+        state: &mut usize,
+        probs: &mut [Probability; STATES],
+    ) -> bool {
+        let entry = &mut probs[*state & (STATES - 1)];
         let prob = entry.zeros.clamp(1, 63);
-        if self.range >> 16 == 0 {
+        if self.range <= 0xffff {
             self.range <<= 16;
             self.code <<= 16;
-            if self.next < self.input.len() {
-                self.code |= u32::from(u16::from_le_bytes([
-                    self.input[self.next],
-                    self.input[self.next + 1],
-                ]));
-                self.next += 2;
+            if let Some((&w, rest)) = self.words.split_first() {
+                self.code |= u32::from(u16::from_le_bytes(w));
+                self.words = rest;
             }
         }
         let bound = (self.range >> 6) * prob;
@@ -190,195 +266,338 @@ impl<'a> RangeDecoder<'a> {
         }
         entry.zeros = entry.zeros + (entry.recent >> 63) as u32 - u32::from(bit);
         entry.recent = (entry.recent << 1) | u64::from(bit);
-        decision.state =
-            ((decision.state << 1) | usize::from(bit)) & (decision.probabilities.len() - 1);
+        *state = ((*state << 1) | usize::from(bit)) & (STATES - 1);
         bit
     }
 }
 
 #[derive(Debug)]
-struct Huffman {
+struct Huffman<const TABLE_BITS: usize, const TABLE_SIZE: usize> {
     frequencies: Vec<u32>,
     table: Vec<u16>,
     remaining: usize,
     period: usize,
-    internal_weights: Vec<u32>,
-    parents: Vec<usize>,
-    sorted: Vec<usize>,
-    lengths: Vec<u32>,
+    work: Vec<u32>,
+    lengths: Vec<u8>,
+    table_dirty: bool,
 }
-impl Huffman {
+
+impl<const TABLE_BITS: usize, const TABLE_SIZE: usize> Huffman<TABLE_BITS, TABLE_SIZE> {
+    const ROOT_SIZE: usize = 1usize << TABLE_BITS;
+
     fn new(symbols: usize, period: usize) -> Result<Self, LzmsError> {
         Self::with_tables(symbols, period, true)
     }
+
     fn for_encoding(symbols: usize, period: usize) -> Result<Self, LzmsError> {
         Self::with_tables(symbols, period, false)
     }
+
     fn with_tables(symbols: usize, period: usize, decoding: bool) -> Result<Self, LzmsError> {
         let mut code = Self {
             frequencies: filled_buffer(symbols, 1)?,
-            table: filled_buffer(if decoding { 1 << 15 } else { 0 }, 0)?,
+            table: filled_buffer(if decoding { TABLE_SIZE } else { 0 }, 0)?,
             remaining: period,
             period,
-            internal_weights: filled_buffer(symbols, 0)?,
-            parents: filled_buffer(symbols.saturating_mul(2).saturating_sub(1), usize::MAX)?,
-            sorted: filled_buffer(symbols, 0)?,
+            work: filled_buffer(symbols, 0)?,
             lengths: filled_buffer(symbols, 0)?,
+            table_dirty: true,
         };
         code.rebuild()?;
+        code.table_dirty = false;
         Ok(code)
     }
+
+    #[inline]
     fn reset(&mut self, symbols: usize) -> Result<(), LzmsError> {
-        resize_within_capacity(&mut self.frequencies, symbols, 1)
-            .map_err(|_| LzmsError::OutOfMemory)?;
-        self.frequencies.fill(1);
-        self.remaining = self.period;
-        self.rebuild()
+        if self.frequencies.len() != symbols {
+            resize_within_capacity(&mut self.frequencies, symbols, 1)
+                .map_err(|_| LzmsError::OutOfMemory)?;
+            self.table_dirty = true;
+        }
+        if self.table_dirty || self.remaining != self.period {
+            self.frequencies.fill(1);
+            self.remaining = self.period;
+        }
+        if self.table_dirty {
+            self.rebuild()?;
+            self.table_dirty = false;
+        }
+        Ok(())
     }
+
+    #[cold]
+    #[inline(never)]
     fn rebuild(&mut self) -> Result<(), LzmsError> {
+        const {
+            assert!(MAX_SYMBOLS <= u16::MAX_SYMBOLS);
+        }
+        self.table_dirty = true;
         let symbols = self.frequencies.len();
+        if symbols > MAX_SYMBOLS {
+            return Err(LzmsError::InvalidHuffmanCode);
+        }
         if symbols == 0 {
-            self.table.fill(0);
+            if !self.table.is_empty() {
+                self.table[..Self::ROOT_SIZE].fill(0);
+            }
+            resize_within_capacity(&mut self.lengths, 0, 0).map_err(|_| LzmsError::OutOfMemory)?;
+            self.remaining = self.period;
             return Ok(());
         }
         if symbols == 1 {
             // Upstream synthesizes a second 1-bit symbol for a one-symbol code.
             if !self.table.is_empty() {
-                self.table[..1 << 14].fill(1);
-                self.table[1 << 14..].fill(17);
+                let half = Self::ROOT_SIZE >> 1;
+                self.table[..half].fill(u16::leaf(0, 1));
+                self.table[half..Self::ROOT_SIZE].fill(u16::leaf(1, 1));
             }
             resize_within_capacity(&mut self.lengths, 1, 1).map_err(|_| LzmsError::OutOfMemory)?;
             self.lengths[0] = 1;
             self.remaining = self.period;
             return Ok(());
         }
-        resize_within_capacity(&mut self.sorted, symbols, 0).map_err(|_| LzmsError::OutOfMemory)?;
-        for (symbol, value) in self.sorted.iter_mut().enumerate() {
-            *value = symbol;
-        }
-        let uniform = self
-            .frequencies
-            .iter()
-            .all(|&frequency| frequency == self.frequencies[0]);
-        let mut counts = [0u32; 16];
-        if uniform {
+
+        resize_within_capacity(&mut self.lengths, symbols, 0)
+            .map_err(|_| LzmsError::OutOfMemory)?;
+
+        let uniform = self.frequencies[0] != 0
+            && self
+                .frequencies
+                .iter()
+                .all(|&frequency| frequency == self.frequencies[0]);
+
+        let mut len_counts = [0u16; MAX_CODEWORD_LEN + 1];
+        let num_used = if uniform {
             // Equal weights form a balanced tree; avoid rebuilding it for every
             // independent block reset. Low symbols retain the longer codes.
             let short = symbols.ilog2() as usize;
             let shorter = (1usize << (short + 1)) - symbols;
-            counts[short] = shorter as u32;
-            counts[short + 1] = (symbols - shorter) as u32;
+            len_counts[short] = shorter as u16;
+            len_counts[short + 1] = (symbols - shorter) as u16;
+            let mut symbol = 0usize;
+            for _ in 0..len_counts[short + 1] {
+                self.lengths[symbol] = (short + 1) as u8;
+                symbol += 1;
+            }
+            for _ in 0..len_counts[short] {
+                self.lengths[symbol] = short as u8;
+                symbol += 1;
+            }
+            symbols
         } else {
-            // Leaf/internal ties prefer leaves; equal leaves prefer smaller symbols;
-            // equal internal nodes prefer their creation order.
-            self.sorted
-                .sort_unstable_by_key(|&symbol| (self.frequencies[symbol], symbol));
-            resize_within_capacity(&mut self.parents, symbols * 2 - 1, usize::MAX)
-                .map_err(|_| LzmsError::OutOfMemory)?;
-            resize_within_capacity(&mut self.internal_weights, symbols, 0)
-                .map_err(|_| LzmsError::OutOfMemory)?;
-            let mut leaf = 0;
-            let mut internal = 0;
-            for node in symbols..self.parents.len() {
-                let built = node - symbols;
-                let mut take = || {
-                    if leaf < symbols
-                        && (internal == built
-                            || self.frequencies[self.sorted[leaf]]
-                                <= self.internal_weights[internal])
-                    {
-                        let symbol = self.sorted[leaf];
-                        leaf += 1;
-                        (self.frequencies[symbol], symbol)
-                    } else {
-                        let index = internal;
-                        internal += 1;
-                        (self.internal_weights[index], symbols + index)
-                    }
-                };
-                let (left_weight, left) = take();
-                let (right_weight, right) = take();
-                self.parents[left] = node;
-                self.parents[right] = node;
-                self.internal_weights[built] = left_weight + right_weight;
-            }
-            // Exact upstream compute_length_counts() algorithm. Valid LZMS
-            // frequency schedules already limit depth to 15; retaining its bounded
-            // length construction also handles arbitrary frequencies identically.
-            let parents = &mut self.parents;
-            counts[1] = 2;
-            let root = parents.len() - 1;
-            parents[root] = 0;
-            for node in (symbols..root).rev() {
-                let depth = parents[parents[node]] + 1;
-                parents[node] = depth;
-                let mut length = depth;
-                if length >= 15 {
-                    length = 14;
-                    while counts[length] == 0 && length > 0 {
-                        length -= 1;
-                    }
+            let used = self.compute_non_uniform_lengths(&mut len_counts)?;
+            if used == 0 {
+                if !self.table.is_empty() {
+                    self.table[..Self::ROOT_SIZE].fill(u16::leaf(MAX_SYMBOLS, 1));
                 }
-                if length == 0 || counts[length] == 0 {
-                    return Err(LzmsError::InvalidHuffmanCode);
+                self.lengths.fill(0);
+                self.remaining = self.period;
+                return Ok(());
+            }
+            if used == 1 {
+                if !self.table.is_empty() {
+                    let half = Self::ROOT_SIZE >> 1;
+                    let active = self.lengths.iter().position(|&l| l != 0).unwrap_or(0);
+                    self.table[..Self::ROOT_SIZE].fill(u16::leaf(MAX_SYMBOLS, 1));
+                    self.table[..half].fill(u16::leaf(active, 1));
                 }
-                counts[length] -= 1;
-                counts[length + 1] += 2;
+                self.remaining = self.period;
+                return Ok(());
             }
-        }
-        // wimlib assigns decreasing lengths to ascending (frequency,symbol),
-        // using the tree solely to derive counts of each length.
-        resize_within_capacity(&mut self.lengths, symbols, 0)
-            .map_err(|_| LzmsError::OutOfMemory)?;
-        self.lengths.fill(0);
-        let sorted = &self.sorted;
-        let lengths = &mut self.lengths;
-        let mut index = 0;
-        for length in (1..=15).rev() {
-            for _ in 0..counts[length] {
-                lengths[sorted[index]] = length as u32;
-                index += 1;
-            }
-        }
+            used
+        };
+
         // Encoders consume canonical lengths, never the expanded decode table.
         if self.table.is_empty() {
             self.remaining = self.period;
             return Ok(());
         }
-        let mut next = [0u32; 16];
-        for length in 2..=15 {
-            next[length] = (next[length - 1] + counts[length - 1]) << 1;
+
+        // Canonical counting-sort into ascending `(length, symbol)` order, then
+        // populate the shared two-level root + subtable array.
+        let mut offsets = [0u16; MAX_CODEWORD_LEN + 1];
+        let mut acc = 0u16;
+        for len in 1..=MAX_CODEWORD_LEN {
+            offsets[len] = acc;
+            acc += len_counts[len];
         }
-        for (symbol, &length) in lengths.iter().enumerate() {
-            let start = (next[length as usize] << (15 - length)) as usize;
-            let end = start + (1 << (15 - length));
-            if end > self.table.len() {
-                return Err(LzmsError::InvalidHuffmanCode);
+        let mut sorted_syms = [0u16; MAX_SYMBOLS];
+        for (sym, &len) in self.lengths[..symbols].iter().enumerate() {
+            if len != 0 {
+                let l = usize::from(len);
+                sorted_syms[usize::from(offsets[l])] = sym as u16;
+                offsets[l] += 1;
             }
-            self.table[start..end].fill(((symbol as u16) << 4) | length as u16);
-            next[length as usize] += 1;
         }
+        fill_two_level_table::<u16, TABLE_BITS, MAX_CODEWORD_LEN>(
+            &mut self.table,
+            &mut len_counts,
+            &sorted_syms[..num_used],
+        )
+        .map_err(|_| LzmsError::InvalidHuffmanCode)?;
+
         self.remaining = self.period;
         Ok(())
     }
-    fn symbol(&mut self, bits: &mut ReverseBits<'_>) -> Result<usize, LzmsError> {
-        let entry = self.table[bits.peek(15) as usize];
-        let length = u32::from(entry & 15);
-        let symbol = usize::from(entry >> 4);
-        if length == 0 || symbol >= self.frequencies.len() {
+
+    fn compute_non_uniform_lengths(
+        &mut self,
+        len_counts: &mut [u16; MAX_CODEWORD_LEN + 1],
+    ) -> Result<usize, LzmsError> {
+        let symbols = self.frequencies.len();
+        resize_within_capacity(&mut self.work, symbols, 0).map_err(|_| LzmsError::OutOfMemory)?;
+        let work = &mut self.work[..symbols];
+
+        const NUM_COUNTERS: usize = 512;
+        let mut counters = [0u16; NUM_COUNTERS];
+        let mut total_freq = 0u64;
+        for &freq in &self.frequencies {
+            total_freq += u64::from(freq);
+            counters[usize::try_from(freq)
+                .unwrap_or(usize::MAX)
+                .min(NUM_COUNTERS - 1)] += 1;
+        }
+        // In-place tree building packs node frequency weights into the upper 22 bits;
+        // periodic `(*f >> 1) + 1` dilution keeps LZMS sums well below 2^22.
+        if total_freq >= (1u64 << (32 - NUM_SYMBOL_BITS)) {
             return Err(LzmsError::InvalidHuffmanCode);
         }
-        bits.consume(length);
-        self.frequencies[symbol] += 1;
+
+        let mut num_used = 0usize;
+        for counter in &mut counters[1..] {
+            let count = usize::from(*counter);
+            *counter = num_used as u16;
+            num_used += count;
+        }
+        let overflow_start = usize::from(counters[NUM_COUNTERS - 1]);
+        for (sym, &freq) in self.frequencies.iter().enumerate() {
+            if freq != 0 {
+                let bucket = usize::try_from(freq)
+                    .unwrap_or(usize::MAX)
+                    .min(NUM_COUNTERS - 1);
+                let idx = usize::from(counters[bucket]);
+                counters[bucket] += 1;
+                work[idx] = (freq << NUM_SYMBOL_BITS) | (sym as u32);
+            } else {
+                self.lengths[sym] = 0;
+            }
+        }
+        let overflow_end = usize::from(counters[NUM_COUNTERS - 1]);
+        if overflow_end > overflow_start + 1 {
+            work[overflow_start..overflow_end].sort_unstable();
+        }
+        if num_used == 0 {
+            return Ok(0);
+        }
+        if num_used == 1 {
+            let sym = (work[0] & SYMBOL_MASK) as usize;
+            self.lengths[sym] = 1;
+            len_counts[1] = 1;
+            return Ok(1);
+        }
+
+        // In-place Huffman tree builder (`wimlib/src/compress_common.c:build_tree`).
+        let a = &mut work[..num_used];
+        let last_idx = num_used - 1;
+        let mut i = 0usize;
+        let mut b = 0usize;
+        let mut e = 0usize;
+        while e < last_idx {
+            let take_two_leaves =
+                i < last_idx && (b == e || (a[i + 1] & FREQ_MASK) <= (a[b] & FREQ_MASK));
+            let take_two_internal = !take_two_leaves
+                && b + 2 <= e
+                && (i > last_idx || (a[b + 1] & FREQ_MASK) < (a[i] & FREQ_MASK));
+            let new_freq = if take_two_leaves {
+                let nf = (a[i] & FREQ_MASK).wrapping_add(a[i + 1] & FREQ_MASK);
+                i += 2;
+                nf
+            } else if take_two_internal {
+                let nf = (a[b] & FREQ_MASK).wrapping_add(a[b + 1] & FREQ_MASK);
+                let p = (e as u32) << NUM_SYMBOL_BITS;
+                a[b] = p | (a[b] & SYMBOL_MASK);
+                a[b + 1] = p | (a[b + 1] & SYMBOL_MASK);
+                b += 2;
+                nf
+            } else {
+                let nf = (a[i] & FREQ_MASK).wrapping_add(a[b] & FREQ_MASK);
+                a[b] = ((e as u32) << NUM_SYMBOL_BITS) | (a[b] & SYMBOL_MASK);
+                i += 1;
+                b += 1;
+                nf
+            };
+            a[e] = new_freq | (a[e] & SYMBOL_MASK);
+            e += 1;
+        }
+
+        // Compute bounded length counts in-place over non-leaf nodes (`0..=last_idx - 1`).
+        len_counts.fill(0);
+        len_counts[1] = 2;
+        let root_idx = num_used - 2;
+        a[root_idx] &= SYMBOL_MASK;
+        for node in (0..root_idx).rev() {
+            let parent = (a[node] >> NUM_SYMBOL_BITS) as usize;
+            let parent_depth = a[parent] >> NUM_SYMBOL_BITS;
+            let depth = parent_depth + 1;
+            a[node] = (a[node] & SYMBOL_MASK) | (depth << NUM_SYMBOL_BITS);
+            let mut len = depth as usize;
+            if len >= MAX_CODEWORD_LEN {
+                len = MAX_CODEWORD_LEN - 1;
+                while len > 0 && len_counts[len] == 0 {
+                    len -= 1;
+                }
+            }
+            if len == 0 || len_counts[len] == 0 {
+                return Err(LzmsError::InvalidHuffmanCode);
+            }
+            len_counts[len] -= 1;
+            len_counts[len + 1] += 2;
+        }
+
+        let mut index = 0usize;
+        for len in (1..=MAX_CODEWORD_LEN).rev() {
+            for _ in 0..len_counts[len] {
+                let sym = (a[index] & SYMBOL_MASK) as usize;
+                self.lengths[sym] = len as u8;
+                index += 1;
+            }
+        }
+        Ok(num_used)
+    }
+
+    #[inline(always)]
+    fn symbol(&mut self, bits: &mut ReverseBits<'_>) -> Result<usize, LzmsError> {
+        bits.ensure(MAX_CODEWORD_LEN as u32);
+        let entry = self.table[bits.peek_loaded(TABLE_BITS as u32) as usize];
+        let (symbol, length) = if TABLE_SIZE > Self::ROOT_SIZE && entry.is_subtable() {
+            decode_subtable_slice::<u16, TABLE_BITS>(&self.table, entry, (bits.buffer >> 32) as u32)
+        } else {
+            (entry.symbol(), entry.length())
+        };
+        let Some(freq) = self.frequencies.get_mut(symbol) else {
+            return Err(LzmsError::InvalidHuffmanCode);
+        };
+        bits.consume(length as u32);
+        *freq += 1;
         self.remaining -= 1;
         if self.remaining == 0 {
-            self.rebuild()?;
-            for frequency in self.frequencies.iter_mut() {
-                *frequency = (*frequency >> 1) + 1;
-            }
+            self.rebuild_and_dilute()?;
         }
         Ok(symbol)
     }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_and_dilute(&mut self) -> Result<(), LzmsError> {
+        self.rebuild()?;
+        for frequency in self.frequencies.iter_mut() {
+            *frequency = (*frequency >> 1) + 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn value(
         &mut self,
         bits: &mut ReverseBits<'_>,
@@ -386,32 +605,88 @@ impl Huffman {
         extra: &[u32],
     ) -> Result<u32, LzmsError> {
         let slot = self.symbol(bits)?;
-        Ok(bases[slot] + bits.read(extra[slot]))
+        let e = extra[slot];
+        if e != 0 {
+            Ok(bases[slot] + bits.read(e))
+        } else {
+            Ok(bases[slot])
+        }
     }
 }
 
+#[inline(always)]
 fn repeat<T: Copy>(queue: &mut [T; 4], index: usize, previous_same: bool) -> T {
     let adjusted = index + usize::from(previous_same);
     let value = queue[adjusted];
-    queue[adjusted] = queue[index];
-    for position in (1..=index).rev() {
-        queue[position] = queue[position - 1];
+    match index {
+        0 => {
+            queue[adjusted] = queue[0];
+        }
+        1 => {
+            queue[adjusted] = queue[1];
+            queue[1] = queue[0];
+        }
+        _ => {
+            queue[adjusted] = queue[2];
+            queue[2] = queue[1];
+            queue[1] = queue[0];
+        }
     }
     value
 }
+
+#[inline(always)]
 fn insert<T: Copy>(queue: &mut [T; 4]) {
-    for index in (1..4).rev() {
-        queue[index] = queue[index - 1];
-    }
+    queue[3] = queue[2];
+    queue[2] = queue[1];
+    queue[1] = queue[0];
 }
-fn rep_index(range: &mut RangeDecoder<'_>, first: &mut Decision, second: &mut Decision) -> usize {
-    if !range.bit(first) {
+
+#[inline(always)]
+fn rep_index<const S0: usize, const S1: usize>(
+    range: &mut RangeDecoder<'_>,
+    s0: &mut usize,
+    p0: &mut [Probability; S0],
+    s1: &mut usize,
+    p1: &mut [Probability; S1],
+) -> usize {
+    if !range.bit(s0, p0) {
         0
-    } else if !range.bit(second) {
+    } else if !range.bit(s1, p1) {
         1
     } else {
         2
     }
+}
+
+type ProbRefs<'a> = (
+    &'a mut [Probability; 16],
+    &'a mut [Probability; 32],
+    &'a mut [Probability; 64],
+    &'a mut [Probability; 64],
+    &'a mut [Probability; 64],
+    &'a mut [Probability; 64],
+    &'a mut [Probability; 64],
+    &'a mut [Probability; 64],
+);
+
+fn split_probs(probs: &mut [Probability]) -> ProbRefs<'_> {
+    fn take<'a, const N: usize>(slice: &mut &'a mut [Probability]) -> &'a mut [Probability; N] {
+        let (head, tail) = core::mem::take(slice).split_at_mut(N);
+        *slice = tail;
+        head.try_into().unwrap()
+    }
+    let mut rem = probs;
+    (
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+        take(&mut rem),
+    )
 }
 
 /// Decompresses a single raw LZMS block into the caller's exact output size.
@@ -438,14 +713,15 @@ pub fn decompress_lzms(input: &[u8], output: &mut [u8]) -> Result<(), LzmsError>
 /// Independent blocks reset adaptive codes, probabilities, and x86 history.
 #[derive(Debug)]
 pub struct LzmsDecoder {
-    literals: Huffman,
-    lengths: Huffman,
-    offsets: Huffman,
-    delta_offsets: Huffman,
-    powers: Huffman,
-    decisions: [Decision; 8],
+    literals: Huffman<10, 1302>,
+    lengths: Huffman<9, 618>,
+    offsets: Huffman<11, 2856>,
+    delta_offsets: Huffman<11, 2856>,
+    powers: Huffman<7, 128>,
+    probs: Vec<Probability>,
     last_target: X86FilterState,
 }
+
 impl LzmsDecoder {
     /// Allocate every bounded decoder workspace, returning an error on failure.
     pub fn new() -> Result<Self, LzmsError> {
@@ -455,19 +731,11 @@ impl LzmsDecoder {
             offsets: Huffman::new(OFFSET_BASES.len(), 1024)?,
             delta_offsets: Huffman::new(OFFSET_BASES.len(), 1024)?,
             powers: Huffman::new(8, 512)?,
-            decisions: [
-                Decision::new(16)?,
-                Decision::new(32)?,
-                Decision::new(64)?,
-                Decision::new(64)?,
-                Decision::new(64)?,
-                Decision::new(64)?,
-                Decision::new(64)?,
-                Decision::new(64)?,
-            ],
+            probs: filled_buffer(TOTAL_PROBS, Probability::default())?,
             last_target: X86FilterState::new()?,
         })
     }
+
     /// Decode one independent block without allocating, even on malformed input.
     /// Output can be partially modified on failure.
     pub fn decompress(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), LzmsError> {
@@ -487,29 +755,29 @@ impl LzmsDecoder {
         self.offsets.reset(slots)?;
         self.delta_offsets.reset(slots)?;
         self.powers.reset(8)?;
-        for decision in &mut self.decisions {
-            decision.state = 0;
-            decision.probabilities.fill(Probability::default());
-        }
+
         let Self {
             literals,
             lengths,
             offsets,
             delta_offsets,
             powers,
-            decisions,
+            probs,
             last_target,
         } = self;
-        let [
-            main,
-            matched,
-            lz,
-            delta,
-            lz_rep0,
-            lz_rep1,
-            delta_rep0,
-            delta_rep1,
-        ] = decisions;
+        probs.fill(Probability::default());
+        let (p_main, p_matched, p_lz, p_delta, p_lz_rep0, p_lz_rep1, p_delta_rep0, p_delta_rep1) =
+            split_probs(probs);
+
+        let mut s_main = 0usize;
+        let mut s_matched = 0usize;
+        let mut s_lz = 0usize;
+        let mut s_delta = 0usize;
+        let mut s_lz_rep0 = 0usize;
+        let mut s_lz_rep1 = 0usize;
+        let mut s_delta_rep0 = 0usize;
+        let mut s_delta_rep1 = 0usize;
+
         let mut bits = ReverseBits::new(input);
         let mut range = RangeDecoder::new(input);
         let mut recent_lz = [1u32, 2, 3, 4];
@@ -517,17 +785,23 @@ impl LzmsDecoder {
         let mut previous = 0;
         let mut produced = 0;
         while produced < output.len() {
-            if !range.bit(main) {
+            if !range.bit(&mut s_main, p_main) {
                 output[produced] = literals.symbol(&mut bits)? as u8;
                 produced += 1;
                 previous = 0;
-            } else if !range.bit(matched) {
-                let offset = if !range.bit(lz) {
+            } else if !range.bit(&mut s_matched, p_matched) {
+                let offset = if !range.bit(&mut s_lz, p_lz) {
                     let value = offsets.value(&mut bits, OFFSET_BASES, EXTRA_OFFSET_BITS)?;
                     insert(&mut recent_lz);
                     value
                 } else {
-                    let index = rep_index(&mut range, lz_rep0, lz_rep1);
+                    let index = rep_index(
+                        &mut range,
+                        &mut s_lz_rep0,
+                        p_lz_rep0,
+                        &mut s_lz_rep1,
+                        p_lz_rep1,
+                    );
                     repeat(&mut recent_lz, index, previous == 1)
                 };
                 recent_lz[0] = offset;
@@ -540,16 +814,22 @@ impl LzmsDecoder {
                 if length > output.len() - produced {
                     return Err(LzmsError::MatchExceedsOutput);
                 }
-                crate::copy_lz_match(output, produced, offset, length);
+                crate::copy_lz_match_wild(output, produced, offset, length);
                 produced += length;
             } else {
-                let pair = if !range.bit(delta) {
+                let pair = if !range.bit(&mut s_delta, p_delta) {
                     let power = powers.symbol(&mut bits)? as u32;
                     let offset = delta_offsets.value(&mut bits, OFFSET_BASES, EXTRA_OFFSET_BITS)?;
                     insert(&mut recent_delta);
                     (power, offset)
                 } else {
-                    let index = rep_index(&mut range, delta_rep0, delta_rep1);
+                    let index = rep_index(
+                        &mut range,
+                        &mut s_delta_rep0,
+                        p_delta_rep0,
+                        &mut s_delta_rep1,
+                        p_delta_rep1,
+                    );
                     repeat(&mut recent_delta, index, previous == 2)
                 };
                 recent_delta[0] = pair;
@@ -565,10 +845,11 @@ impl LzmsDecoder {
     }
 }
 
+#[inline]
 fn copy_delta(
     output: &mut [u8],
     mut produced: usize,
-    length: usize,
+    mut length: usize,
     power: u32,
     raw_offset: u32,
 ) -> Result<(), LzmsError> {
@@ -593,11 +874,29 @@ fn copy_delta(
     }
     let offset = offset as usize;
     let span = span as usize;
-    for _ in 0..length {
-        output[produced] = output[produced - offset]
-            .wrapping_add(output[produced - span])
-            .wrapping_sub(output[produced - offset - span]);
-        produced += 1;
+    if span == 1 {
+        let mut prev = output[produced - 1];
+        let win = &mut output[produced - offset - 1..produced + length];
+        for i in 0..length {
+            let val = win[i + 1].wrapping_add(prev).wrapping_sub(win[i]);
+            win[offset + 1 + i] = val;
+            prev = val;
+        }
+        return Ok(());
+    }
+
+    while length > 0 {
+        let step = length.min(span);
+        let (done, rest) = output.split_at_mut(produced);
+        let c = &done[produced - offset..produced - offset + step];
+        let b = &done[produced - span..produced - span + step];
+        let d = &done[produced - offset - span..produced - offset - span + step];
+        let dst = &mut rest[..step];
+        for i in 0..step {
+            dst[i] = c[i].wrapping_add(b[i]).wrapping_sub(d[i]);
+        }
+        produced += step;
+        length -= step;
     }
     Ok(())
 }
@@ -608,30 +907,40 @@ fn undo_x86_filter(data: &mut [u8]) -> Result<(), LzmsError> {
     undo_x86_filter_with_workspace(data, &mut last_target);
     Ok(())
 }
+
 fn undo_x86_filter_with_workspace(data: &mut [u8], state: &mut X86FilterState) {
     if data.len() <= 17 {
         return;
     }
     let base = state.begin(data.len());
-    let last_target = &mut state.targets;
+    let last_target: &mut [i32; 65536] = match state.targets.as_mut_slice().try_into() {
+        Ok(arr) => arr,
+        Err(_) => return,
+    };
+    let limit = data.len() - 16;
     let mut last_x86 = -1024i32;
     let mut position = 1usize;
-    while position < data.len() - 16 {
-        if !x86_opcode_in_word(&data[position..position + 8]) {
+    while position < limit {
+        let word = u64::from_le_bytes(data[position..position + 8].try_into().unwrap());
+        let mask = x86_opcode_mask(word);
+        if mask == 0 {
             position += 8;
             continue;
         }
-        let byte = data[position];
+        position += (mask.trailing_zeros() >> 3) as usize;
+        if position >= limit {
+            break;
+        }
+        let win = &mut data[position..position + 8];
+        let byte = win[0];
         let mut max_offset = 1023;
         let opcode_length = match byte {
-            0xff if data[position + 1] == 0x15 => 2,
-            0xf0 if data[position + 1] == 0x83 && data[position + 2] == 0x05 => 3,
+            0xff if win[1] == 0x15 => 2,
+            0xf0 if win[1] == 0x83 && win[2] == 0x05 => 3,
             0x48 | 0x4c
-                if data[position + 2] & 7 == 5
-                    && (data[position + 1] == 0x8d
-                        || (data[position + 1] == 0x8b
-                            && byte & 4 == 0
-                            && data[position + 2] & 0xf0 == 0)) =>
+                if win[2] & 7 == 5
+                    && (win[1] == 0x8d
+                        || (win[1] == 0x8b && byte & 4 == 0 && win[2] & 0xf0 == 0)) =>
             {
                 3
             }
@@ -649,27 +958,20 @@ fn undo_x86_filter_with_workspace(data: &mut [u8], state: &mut X86FilterState) {
             }
         };
         let index = position as i32;
-        let start = position + opcode_length;
+        let mut value =
+            u32::from_le_bytes(win[opcode_length..opcode_length + 4].try_into().unwrap());
         if index - last_x86 <= max_offset {
-            let value = u32::from_le_bytes([
-                data[start],
-                data[start + 1],
-                data[start + 2],
-                data[start + 3],
-            ]);
-            data[start..start + 4].copy_from_slice(&value.wrapping_sub(index as u32).to_le_bytes());
+            value = value.wrapping_sub(index as u32);
+            win[opcode_length..opcode_length + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let target = ((index as u32).wrapping_add(u32::from(u16::from_le_bytes([
-            data[start],
-            data[start + 1],
-        ]))) & 0xffff) as usize;
+        let target = ((index as u32).wrapping_add(value) & 0xffff) as usize;
         let instruction_end = index + opcode_length as i32 + 3;
         let stamp = base + instruction_end;
         if last_target[target] >= base && stamp - last_target[target] <= 65535 {
             last_x86 = instruction_end;
         }
         last_target[target] = stamp;
-        position = start + 4;
+        position += opcode_length + 4;
     }
 }
 
@@ -855,7 +1157,7 @@ mod tests {
 
     #[test]
     fn uniform_reset_preserves_balanced_symbol_order_and_single_symbol_lengths() {
-        let mut code = Huffman::new(54, 512).unwrap();
+        let mut code = Huffman::<9, 618>::new(54, 512).unwrap();
         // The original canonical code assigns the 44 longer codes first and
         // the ten shorter codes last for this 54-symbol equal-frequency tree.
         assert_eq!(&code.lengths[..44], &[6; 44]);
@@ -866,14 +1168,15 @@ mod tests {
         assert_eq!(&code.lengths[..44], &[6; 44]);
         code.reset(1).unwrap();
         assert_eq!(&code.lengths[..], &[1]);
-        assert_eq!(&code.table[..1 << 14], &[1; 1 << 14]);
+        assert_eq!(&code.table[..1 << 8], &[1; 1 << 8]);
+        assert_eq!(&code.table[1 << 8..1 << 9], &[17; 1 << 8]);
         code.reset(0).unwrap();
-        assert!(code.table.iter().all(|&entry| entry == 0));
+        assert!(code.table[..1 << 9].iter().all(|&entry| entry == 0));
     }
 
     #[test]
     fn bounded_huffman_lengths_match_original_c_for_deep_fibonacci_tree() {
-        let mut code = Huffman::new(20, 1024).unwrap();
+        let mut code = Huffman::<9, 618>::new(20, 1024).unwrap();
         code.frequencies[0] = 1;
         code.frequencies[1] = 1;
         for symbol in 2..20 {
@@ -882,18 +1185,36 @@ mod tests {
         code.rebuild().unwrap();
         // Independent C make_canonical_huffman_code(20,15,...) observation;
         // generator: tests/fixtures/lzms_huffman_oracle.c.
-        let expected = [
+        let expected: [u8; 20] = [
             15, 15, 15, 15, 15, 15, 15, 15, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
         ];
-        for (symbol, length) in expected.into_iter().enumerate() {
-            let entry = code
-                .table
-                .iter()
-                .find(|&&entry| usize::from(entry >> 4) == symbol)
-                .unwrap();
-            assert_eq!(entry & 15, length);
+        assert_eq!(&code.lengths[..20], &expected);
+        // Decode every canonical codeword via two-level table lookup.
+        let mut counts = [0usize; 16];
+        for &len in &expected {
+            counts[usize::from(len)] += 1;
         }
-        assert!(code.table.iter().all(|entry| entry & 15 > 0));
+        let mut next = [0u32; 16];
+        for len in 2..=15 {
+            next[len] = (next[len - 1] + counts[len - 1] as u32) << 1;
+        }
+        for (sym, &len) in expected.iter().enumerate() {
+            let cw = next[usize::from(len)];
+            next[usize::from(len)] += 1;
+            let word = (cw << (16 - len)) as u16;
+            let bytes = word.to_le_bytes();
+            let mut bits = ReverseBits::new(&bytes);
+            assert_eq!(code.symbol(&mut bits).unwrap(), sym);
+        }
+    }
+
+    #[test]
+    fn frequency_sum_guard_rejects_32bit_overflow() {
+        let mut code = Huffman::<9, 618>::new(6, 1024).unwrap();
+        code.frequencies.copy_from_slice(&[
+            2_100_000, 2_100_000, 3_000_000, 3_000_000, 3_000_000, 3_000_000,
+        ]);
+        assert_eq!(code.rebuild(), Err(LzmsError::InvalidHuffmanCode));
     }
 
     #[test]

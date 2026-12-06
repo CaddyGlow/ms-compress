@@ -2,7 +2,8 @@
 //! Stateful cabinet LZX decoding using the existing WIM canonical-code machinery.
 
 use super::{
-    Code, EXTRA_BITS, HuffmanBits, LENGTH_SYMBOLS, LzxError, OFFSET_BASE, Workspace, read_lengths,
+    EXTRA_BITS, HuffmanBits, LENGTH_SYMBOLS, LzxError, MAIN_SYMBOLS, OFFSET_BASE, Workspace,
+    decode_huffman, inverse_e8, read_lengths,
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -172,7 +173,7 @@ impl CabinetLzxDecoder {
             // Hoist block/frame limits out of the symbol loop. A run cannot
             // cross either boundary, so remaining advances once per run.
             while position < run_end {
-                let symbol = self.workspace.main.read_nonempty(&mut bits, 16)?;
+                let symbol = decode_huffman(&self.workspace.main, &mut bits);
                 bits.check()?;
                 if symbol < 256 {
                     self.window[self.window_position] = symbol as u8;
@@ -182,10 +183,10 @@ impl CabinetLzxDecoder {
                 }
                 let mut length = symbol & 7;
                 if length == 7 {
-                    if self.workspace.lengths.empty {
+                    if self.workspace.lengths.is_empty() {
                         return Err(CabinetLzxError::EmptyCode);
                     }
-                    length += self.workspace.lengths.read_nonempty(&mut bits, 16)?;
+                    length += decode_huffman(&self.workspace.lengths, &mut bits);
                 }
                 length += 2;
                 let slot = (symbol - 256) / 8;
@@ -198,11 +199,10 @@ impl CabinetLzxDecoder {
                     let mut extra =
                         bits.read(EXTRA_BITS[slot] - if aligned { 3 } else { 0 }) as usize;
                     if aligned {
-                        if self.workspace.aligned.empty {
+                        if self.workspace.aligned.is_empty() {
                             return Err(CabinetLzxError::EmptyCode);
                         }
-                        extra =
-                            (extra << 3) | self.workspace.aligned.read_nonempty(&mut bits, 7)?;
+                        extra = (extra << 3) | decode_huffman(&self.workspace.aligned, &mut bits);
                     }
                     self.recent[2] = self.recent[1];
                     self.recent[1] = self.recent[0];
@@ -230,7 +230,7 @@ impl CabinetLzxDecoder {
         self.produced += output.len() as u64;
         // Keep untransformed bytes in the history window for subsequent matches.
         if self.intel_started && self.intel_size != 0 && frame_start < 0x4000_0000 {
-            inverse_cabinet_e8(output, frame_start, self.intel_size);
+            inverse_e8(output, frame_start, self.intel_size);
         }
         Ok(())
     }
@@ -298,24 +298,40 @@ impl CabinetLzxDecoder {
                     for length in &mut lengths {
                         *length = bits.read(3) as u8;
                     }
-                    self.workspace.aligned = Code::new(&lengths, 7)?;
+                    self.workspace
+                        .aligned
+                        .rebuild::<8>(&lengths)
+                        .map_err(LzxError::from)?;
                 }
                 let workspace = &mut self.workspace;
-                read_lengths(bits, &mut workspace.main_lengths[..256], 256)?;
                 read_lengths(
                     bits,
+                    &mut workspace.pre,
+                    &mut workspace.main_lengths[..256],
+                    256,
+                )?;
+                read_lengths(
+                    bits,
+                    &mut workspace.pre,
                     &mut workspace.main_lengths[256..self.main_symbols],
                     self.main_symbols - 256,
                 )?;
                 read_lengths(
                     bits,
+                    &mut workspace.pre,
                     &mut workspace.length_lengths[..LENGTH_SYMBOLS],
                     LENGTH_SYMBOLS,
                 )?;
                 bits.check()?;
-                workspace.main = Code::new(&workspace.main_lengths[..self.main_symbols], 16)?;
-                workspace.lengths = Code::new(&workspace.length_lengths[..LENGTH_SYMBOLS], 16)?;
-                if workspace.main.empty {
+                workspace
+                    .main
+                    .rebuild::<MAIN_SYMBOLS>(&workspace.main_lengths[..self.main_symbols])
+                    .map_err(LzxError::from)?;
+                workspace
+                    .lengths
+                    .rebuild::<LENGTH_SYMBOLS>(&workspace.length_lengths[..LENGTH_SYMBOLS])
+                    .map_err(LzxError::from)?;
+                if workspace.main.is_empty() {
                     return Err(CabinetLzxError::EmptyCode);
                 }
                 self.intel_started |= workspace.main_lengths[0xe8] != 0;
@@ -336,38 +352,6 @@ impl CabinetLzxDecoder {
             _ => return Err(LzxError::InvalidBlockType.into()),
         }
         Ok(())
-    }
-}
-
-fn inverse_cabinet_e8(output: &mut [u8], frame_start: u64, file_size: i32) {
-    let mut position = 0;
-    while position + 10 < output.len() {
-        // Skip eight non-E8 bytes with one word probe. The zero-byte test may
-        // report extra candidates, but can never skip a real E8 byte.
-        let bytes = &output[position..position + 8];
-        let word = u64::from_ne_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) ^ 0xe8e8_e8e8_e8e8_e8e8;
-        if word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 == 0 {
-            position += 8;
-            continue;
-        }
-        if output[position] != 0xe8 {
-            position += 1;
-            continue;
-        }
-        let bytes = &output[position + 1..position + 5];
-        let absolute = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let current = (frame_start + position as u64) as i32;
-        if absolute >= -current && absolute < file_size {
-            let relative = if absolute >= 0 {
-                absolute.wrapping_sub(current)
-            } else {
-                absolute.wrapping_add(file_size)
-            };
-            output[position + 1..position + 5].copy_from_slice(&relative.to_le_bytes());
-        }
-        position += 5;
     }
 }
 
@@ -413,6 +397,7 @@ impl<'a> CabinetBits<'a> {
 }
 
 impl HuffmanBits for CabinetBits<'_> {
+    #[inline(always)]
     fn ensure(&mut self, count: usize) {
         while self.available < count {
             let Some(word) = self.input[self.next..].get(..2) else {
@@ -425,14 +410,12 @@ impl HuffmanBits for CabinetBits<'_> {
         }
     }
 
+    #[inline(always)]
     fn peek(&self, count: usize) -> u32 {
-        if count == 0 {
-            0
-        } else {
-            (self.buffer >> (64 - count)) as u32
-        }
+        ((self.buffer >> 1) >> (63 - count)) as u32
     }
 
+    #[inline(always)]
     fn remove(&mut self, count: usize) {
         if count > self.available {
             self.truncated = true;
@@ -521,7 +504,7 @@ mod history_regression {
                     }
                     let mut expected = bytes.clone();
                     scalar(&mut expected, start, 12000000);
-                    inverse_cabinet_e8(&mut bytes, start, 12000000);
+                    inverse_e8(&mut bytes, start, 12000000);
                     assert_eq!(
                         bytes, expected,
                         "length={length}, lane={lane}, start={start}"

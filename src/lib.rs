@@ -62,6 +62,8 @@ pub mod lzma;
 
 #[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
 pub mod context;
+#[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
+mod huffman;
 #[cfg(feature = "lznt1")]
 pub mod lznt1;
 #[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
@@ -97,6 +99,7 @@ pub use xpress::{decompress_xpress, decompress_xpress_huffman_buffer, decompress
     feature = "lzx",
     feature = "lzms"
 ))]
+#[inline]
 fn copy_lz_match(output: &mut [u8], position: usize, offset: usize, length: usize) {
     if length <= offset {
         output.copy_within(position - offset..position - offset + length, position);
@@ -112,6 +115,33 @@ fn copy_lz_match(output: &mut [u8], position: usize, offset: usize, length: usiz
             copied += count;
         }
     }
+}
+
+// Fast match copy for exact-sized WIM decoder buffers; may overwrite up to 16
+// trailing bytes within `output[position..]` (never past `output.len()`), so
+// callers must completely fill `output` before returning `Ok(())`.
+#[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
+#[inline(always)]
+fn copy_lz_match_wild(output: &mut [u8], position: usize, offset: usize, length: usize) {
+    let slack = output.len() - position;
+    if offset >= 8 && length.wrapping_sub(1) < 16 && slack >= 16 {
+        let src = position - offset;
+        let w0: [u8; 8] = output[src..src + 8].try_into().unwrap();
+        output[position..position + 8].copy_from_slice(&w0);
+        if length > 8 {
+            let w1: [u8; 8] = output[src + 8..src + 16].try_into().unwrap();
+            output[position + 8..position + 16].copy_from_slice(&w1);
+        }
+        return;
+    }
+    copy_lz_match_wild_slow(output, position, offset, length);
+}
+
+#[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
+#[cold]
+#[inline(never)]
+fn copy_lz_match_wild_slow(output: &mut [u8], position: usize, offset: usize, length: usize) {
+    copy_lz_match(output, position, offset, length);
 }
 
 /// A malformed XPRESS Huffman block.
@@ -190,6 +220,33 @@ mod match_copy_tests {
                 }
                 super::copy_lz_match(&mut actual, 64, offset, length);
                 assert_eq!(actual, expected, "offset={offset}, length={length}");
+            }
+        }
+    }
+
+    #[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
+    #[test]
+    fn wild_matches_agree_with_forward_byte_copy_across_slack_and_lengths() {
+        for offset in 1..=64 {
+            for length in [
+                0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 64, 127, 4096,
+            ] {
+                for slack in [0, 1, 7, 8, 16, 24, 32] {
+                    let mut expected = vec![0; 64 + length + slack];
+                    for (i, byte) in expected[..64].iter_mut().enumerate() {
+                        *byte = (i * 37) as u8;
+                    }
+                    let mut actual = expected.clone();
+                    for i in 64..64 + length {
+                        expected[i] = expected[i - offset];
+                    }
+                    super::copy_lz_match_wild(&mut actual, 64, offset, length);
+                    assert_eq!(
+                        actual[..64 + length],
+                        expected[..64 + length],
+                        "offset={offset}, length={length}, slack={slack}"
+                    );
+                }
             }
         }
     }
