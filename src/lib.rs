@@ -62,7 +62,7 @@ pub mod lzma;
 
 #[cfg(any(feature = "xpress", feature = "lzx", feature = "lzms"))]
 pub mod context;
-#[cfg(feature = "xpress")]
+#[cfg(any(feature = "xpress", feature = "lzx"))]
 mod huffman;
 #[cfg(feature = "lznt1")]
 pub mod lznt1;
@@ -120,7 +120,7 @@ fn copy_lz_match(output: &mut [u8], position: usize, offset: usize, length: usiz
 // Fast match copy for exact-sized WIM decoder buffers; may overwrite up to 16
 // trailing bytes within `output[position..]` (never past `output.len()`), so
 // callers must completely fill `output` before returning `Ok(())`.
-#[cfg(feature = "xpress")]
+#[cfg(any(feature = "xpress", feature = "lzx"))]
 #[inline(always)]
 fn copy_lz_match_wild(output: &mut [u8], position: usize, offset: usize, length: usize) {
     let slack = output.len() - position;
@@ -137,7 +137,7 @@ fn copy_lz_match_wild(output: &mut [u8], position: usize, offset: usize, length:
     copy_lz_match_wild_slow(output, position, offset, length);
 }
 
-#[cfg(feature = "xpress")]
+#[cfg(any(feature = "xpress", feature = "lzx"))]
 #[cold]
 #[inline(never)]
 fn copy_lz_match_wild_slow(output: &mut [u8], position: usize, offset: usize, length: usize) {
@@ -224,7 +224,7 @@ mod match_copy_tests {
         }
     }
 
-    #[cfg(feature = "xpress")]
+    #[cfg(any(feature = "xpress", feature = "lzx"))]
     #[test]
     fn wild_matches_agree_with_forward_byte_copy_across_slack_and_lengths() {
         for offset in 1..=64 {

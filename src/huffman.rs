@@ -66,6 +66,52 @@ impl TableEntry for u16 {
     }
 }
 
+#[cfg(feature = "lzx")]
+impl TableEntry for u32 {
+    // Bit 31 distinguishes subtable pointers from leaves; leaves pack symbol + 4-bit len
+    // (capped at 16-bit symbol indices to match `sorted_syms: &[u16]`),
+    // and subtable pointers pack offset + 4-bit `(subtable_bits - 1)` (<= 14).
+    const MAX_SYMBOLS: usize = 1 << 16;
+    const MAX_TABLE_SIZE: usize = 1 << 24;
+    const MAX_SUBTABLE_BITS: usize = 15;
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn leaf(symbol: usize, len: usize) -> Self {
+        ((symbol as u32) << 4) | (len as u32)
+    }
+
+    #[inline(always)]
+    fn subtable(pos: usize, bits: usize) -> Self {
+        0x8000_0000 | ((pos as u32) << 4) | ((bits - 1) as u32)
+    }
+
+    #[inline(always)]
+    fn is_subtable(self) -> bool {
+        (self as i32) < 0
+    }
+
+    #[inline(always)]
+    fn symbol(self) -> usize {
+        (self >> 4) as usize
+    }
+
+    #[inline(always)]
+    fn length(self) -> usize {
+        (self & 0xf) as usize
+    }
+
+    #[inline(always)]
+    fn subtable_pos(self) -> usize {
+        ((self & 0x7fff_ffff) >> 4) as usize
+    }
+
+    #[inline(always)]
+    fn subtable_bits(self) -> usize {
+        ((self & 0xf) + 1) as usize
+    }
+}
+
 /// Populate a two-level canonical decode table from `len_counts[1..=MAX_LEN]` and
 /// `sorted_syms` ordered by ascending `(codeword_len, symbol)`.
 pub(crate) fn fill_two_level_table<E: TableEntry, const TABLE_BITS: usize, const MAX_LEN: usize>(
@@ -197,6 +243,55 @@ impl<E: TableEntry, const TABLE_BITS: usize, const MAX_LEN: usize, const TABLE_S
     ) -> Result<(), InvalidCode> {
         self.empty = false;
         fill_two_level_table::<E, TABLE_BITS, MAX_LEN>(&mut self.table, len_counts, sorted_syms)
+    }
+
+    #[cfg(feature = "lzx")]
+    pub(crate) fn rebuild<const MAX_SYMBOLS: usize>(
+        &mut self,
+        lengths: &[u8],
+    ) -> Result<(), InvalidCode> {
+        const {
+            assert!(MAX_SYMBOLS <= E::MAX_SYMBOLS);
+        }
+        if lengths.len() > MAX_SYMBOLS {
+            return Err(InvalidCode);
+        }
+        let mut counts = [0u16; 17];
+        for &length in lengths {
+            let len = usize::from(length);
+            if len > MAX_LEN {
+                return Err(InvalidCode);
+            }
+            counts[len] += 1;
+        }
+        let mut offsets = [0usize; 17];
+        let mut num_used = 0usize;
+        let mut remaining = 1i32;
+        for len in 1..=MAX_LEN {
+            let count = counts[len];
+            remaining = (remaining << 1) - i32::from(count);
+            if remaining < 0 {
+                return Err(InvalidCode);
+            }
+            offsets[len] = num_used;
+            num_used += usize::from(count);
+        }
+        if num_used == 0 {
+            self.clear_empty();
+            return Ok(());
+        }
+        if remaining != 0 {
+            return Err(InvalidCode);
+        }
+        let mut sorted_syms = [0u16; MAX_SYMBOLS];
+        for (sym, &length) in lengths.iter().enumerate() {
+            if length != 0 {
+                let l = usize::from(length);
+                sorted_syms[offsets[l]] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        self.fill(&mut counts, &sorted_syms[..num_used])
     }
 
     /// Resolve a second-level lookup from left-aligned bits (`buffer`),
