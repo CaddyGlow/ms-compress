@@ -106,13 +106,13 @@ impl Forward {
 }
 #[derive(Debug)]
 struct Code {
-    huffman: Huffman,
+    huffman: Huffman<11, 0>,
     codes: Vec<(u32, u32)>,
 }
 impl Code {
     fn new(symbols: usize, period: usize) -> Result<Self, EncodeError> {
         let mut code = Self {
-            huffman: Huffman::for_encoding(symbols, period)?,
+            huffman: Huffman::<11, 0>::for_encoding(symbols, period)?,
             codes: filled_buffer(symbols, (0, 0))?,
         };
         code.rebuild_codes();
@@ -127,12 +127,12 @@ impl Code {
     }
     fn rebuild_codes(&mut self) {
         // The decoder already retains each canonical length. Reconstruct codes
-        // by symbol, avoiding a scan of all 32768 decoder-table entries.
+        // by symbol, avoiding a scan of all decoder-table entries.
         let lengths = &self.huffman.lengths[..self.codes.len()];
         let mut counts = [0u32; 16];
         for &length in lengths {
             if length != 0 {
-                counts[length as usize] += 1;
+                counts[usize::from(length)] += 1;
             }
         }
         let mut next = [0u32; 16];
@@ -140,8 +140,9 @@ impl Code {
             next[length] = (next[length - 1] + counts[length - 1]) << 1;
         }
         for (code, &length) in self.codes.iter_mut().zip(lengths) {
-            *code = (next[length as usize], length);
-            next[length as usize] += u32::from(length != 0);
+            let l = u32::from(length);
+            *code = (next[usize::from(length)], l);
+            next[usize::from(length)] += u32::from(length != 0);
         }
     }
 }
@@ -532,12 +533,19 @@ fn filter(data: &mut [u8], state: &mut X86FilterState) {
     }
     let base = state.begin(data.len());
     let last_target = &mut state.targets;
+    let limit = data.len() - 16;
     let mut last_x86 = -1024i32;
     let mut position = 1usize;
-    while position < data.len() - 16 {
-        if !x86_opcode_in_word(&data[position..position + 8]) {
+    while position < limit {
+        let word = u64::from_le_bytes(data[position..position + 8].try_into().unwrap());
+        let mask = x86_opcode_mask(word);
+        if mask == 0 {
             position += 8;
             continue;
+        }
+        position += (mask.trailing_zeros() >> 3) as usize;
+        if position >= limit {
+            break;
         }
         let byte = data[position];
         let mut max_offset = 1023;

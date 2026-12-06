@@ -11,6 +11,7 @@ pub(crate) trait TableEntry: Copy {
     const MAX_SYMBOLS: usize;
     const MAX_TABLE_SIZE: usize;
     const MAX_SUBTABLE_BITS: usize;
+    #[cfg(any(feature = "xpress", feature = "lzx"))]
     const ZERO: Self;
 
     fn leaf(symbol: usize, len: usize) -> Self;
@@ -28,6 +29,7 @@ impl TableEntry for u16 {
     const MAX_SYMBOLS: usize = 2048;
     const MAX_TABLE_SIZE: usize = 4096;
     const MAX_SUBTABLE_BITS: usize = 8;
+    #[cfg(any(feature = "xpress", feature = "lzx"))]
     const ZERO: Self = 0;
 
     #[inline(always)]
@@ -192,7 +194,35 @@ pub(crate) fn fill_two_level_table<E: TableEntry, const TABLE_BITS: usize, const
     Ok(())
 }
 
+/// Resolve a second-level lookup from left-aligned bits (`buffer`),
+/// shifting past `TABLE_BITS` inside the cold path to keep hot loops lean.
+#[inline(always)]
+fn decode_subtable_inner<E: TableEntry, const TABLE_BITS: usize>(
+    table: &[E],
+    entry: E,
+    buffer: u32,
+) -> (usize, usize) {
+    let sub_pos = entry.subtable_pos();
+    let sub_bits = entry.subtable_bits();
+    let sub_idx = ((buffer << TABLE_BITS) >> (32 - sub_bits)) as usize;
+    let sub_entry = table[sub_pos + sub_idx];
+    (sub_entry.symbol(), TABLE_BITS + sub_entry.length())
+}
+
+/// Slice-backed cold second-level lookup for dynamically sized tables (LZMS).
+#[cfg(feature = "lzms")]
+#[cold]
+#[inline(never)]
+pub(crate) fn decode_subtable_slice<E: TableEntry, const TABLE_BITS: usize>(
+    table: &[E],
+    entry: E,
+    buffer: u32,
+) -> (usize, usize) {
+    decode_subtable_inner::<E, TABLE_BITS>(table, entry, buffer)
+}
+
 /// Fixed-capacity two-level canonical Huffman decode table.
+#[cfg(any(feature = "xpress", feature = "lzx"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TwoLevelTable<
     E: TableEntry,
@@ -204,6 +234,7 @@ pub(crate) struct TwoLevelTable<
     empty: bool,
 }
 
+#[cfg(any(feature = "xpress", feature = "lzx"))]
 impl<E: TableEntry, const TABLE_BITS: usize, const MAX_LEN: usize, const TABLE_SIZE: usize>
     TwoLevelTable<E, TABLE_BITS, MAX_LEN, TABLE_SIZE>
 {
@@ -299,10 +330,6 @@ impl<E: TableEntry, const TABLE_BITS: usize, const MAX_LEN: usize, const TABLE_S
     #[cold]
     #[inline(never)]
     pub(crate) fn decode_subtable(&self, entry: E, buffer: u32) -> (usize, usize) {
-        let sub_pos = entry.subtable_pos();
-        let sub_bits = entry.subtable_bits();
-        let sub_idx = ((buffer << TABLE_BITS) >> (32 - sub_bits)) as usize;
-        let sub_entry = self.table[sub_pos + sub_idx];
-        (sub_entry.symbol(), TABLE_BITS + sub_entry.length())
+        decode_subtable_inner::<E, TABLE_BITS>(&self.table, entry, buffer)
     }
 }
